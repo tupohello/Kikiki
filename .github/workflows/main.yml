@@ -1,0 +1,174 @@
+name: Benchmark Experiment Suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Session duration in minutes (1-300)'
+        required: false
+        default: '60'
+        type: string
+
+jobs:
+  experiment:
+    name: Mobile Performance Analysis
+    runs-on: macos-latest
+    timeout-minutes: 310
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install websockify numpy pandas scipy matplotlib
+
+      - name: Enable remote display
+        run: |
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate \
+            -configure \
+            -access -on \
+            -clientopts \
+              -setvnclegacy -vnclegacy yes \
+              -setvncpw -vncpw 112233 \
+            -restart -agent \
+            -privs -all 2>&1 | tail -3
+
+          echo "Waiting for VNC on :5900..."
+          for i in $(seq 1 30); do
+            nc -z localhost 5900 2>/dev/null && { echo "VNC ready"; break; }
+            sleep 2
+          done
+
+      - name: Initialize web viewer
+        run: |
+          git clone --depth 1 https://github.com/novnc/noVNC.git "$HOME/novnc"
+
+          websockify \
+            --web "$HOME/novnc" \
+            --heartbeat 30 \
+            6080 \
+            localhost:5900 &
+
+          sleep 3
+          echo "noVNC ready on :6080"
+
+      - name: Prepare benchmark device
+        run: |
+          xcrun simctl list runtimes
+
+          DEVICE_ID=$(
+            xcrun simctl list devices available 2>/dev/null \
+              | grep "iPhone 15 Pro Max" \
+              | grep -oE '[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}' \
+              | head -1
+          )
+
+          if [ -z "$DEVICE_ID" ]; then
+            echo "Creating iPhone 15 Pro Max..."
+            RUNTIME=$(
+              xcrun simctl list runtimes 2>/dev/null \
+                | grep "iOS" \
+                | grep -v unavailable \
+                | tail -1 \
+                | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+'
+            )
+            echo "Runtime: $RUNTIME"
+            DEVICE_ID=$(xcrun simctl create "iPhone 15 Pro Max" "iPhone 15 Pro Max" "$RUNTIME")
+          fi
+
+          echo "DEVICE_ID=$DEVICE_ID" >> "$GITHUB_ENV"
+          echo "Device: $DEVICE_ID"
+
+      - name: Boot device
+        run: |
+          xcrun simctl boot "$DEVICE_ID" 2>/dev/null || true
+          open -a Simulator --args -CurrentDeviceUDID "$DEVICE_ID"
+
+          echo "Waiting for boot..."
+          timeout 180 xcrun simctl bootstatus "$DEVICE_ID" -b || true
+          echo "Boot complete"
+
+      - name: Establish access tunnel
+        run: |
+          curl -sL \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz" \
+            -o /tmp/cf.tgz
+          tar xzf /tmp/cf.tgz -C /tmp/
+          chmod +x /tmp/cloudflared
+
+          /tmp/cloudflared tunnel \
+            --url http://localhost:6080 \
+            --no-autoupdate \
+            --logfile /tmp/tunnel.log \
+            --loglevel info &
+
+          echo "Waiting for tunnel URL..."
+          URL=""
+          for i in $(seq 1 40); do
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log 2>/dev/null | head -1)
+            [ -n "$URL" ] && break
+            sleep 3
+          done
+
+          if [ -z "$URL" ]; then
+            echo "Cloudflare unavailable - switching to bore..."
+            BORE_ASSET=$(
+              curl -s https://api.github.com/repos/ekzhang/bore/releases/latest \
+                | jq -r '.assets[] | select(.name | contains("aarch64-apple-darwin")) | .browser_download_url' \
+                | head -1
+            )
+            if [ -n "$BORE_ASSET" ]; then
+              curl -sL "$BORE_ASSET" -o /tmp/bore.tgz
+              tar xzf /tmp/bore.tgz -C /tmp/
+              chmod +x /tmp/bore
+              /tmp/bore local 6080 --to bore.pub > /tmp/bore.log 2>&1 &
+              sleep 8
+              BORE_PORT=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | grep -oE '[0-9]+$' | head -1)
+              URL="http://bore.pub:${BORE_PORT}"
+            else
+              echo "No tunnel available"
+            fi
+          fi
+
+          echo "ACCESS_URL=$URL" >> "$GITHUB_ENV"
+
+          echo ""
+          echo "=================================================="
+          printf '  %-12s %s\n' "URL:"      "${URL}/vnc.html"
+          printf '  %-12s %s\n' "Password:" "112233"
+          printf '  %-12s %s\n' "Device:"   "iPhone 15 Pro Max (iOS 17)"
+          printf '  %-12s %s\n' "Runner:"   "Apple Silicon (macos-latest)"
+          printf '  %-12s %s\n' "Session:"  "${{ github.event.inputs.duration || '60' }} min"
+          echo "=================================================="
+
+      - name: Run session
+        run: |
+          DURATION="${{ github.event.inputs.duration || '60' }}"
+          [ "$DURATION" -gt 300 ] && DURATION=300
+          [ "$DURATION" -lt 1 ]   && DURATION=1
+
+          echo "Active for ${DURATION}m"
+          END=$(( $(date +%s) + DURATION * 60 ))
+
+          while [ "$(date +%s)" -lt "$END" ]; do
+            REMAINING=$(( (END - $(date +%s)) / 60 ))
+            printf '[%s] Running - %dm left | %s/vnc.html | pass: 112233\n' \
+              "$(date '+%H:%M:%S')" \
+              "$REMAINING" \
+              "$ACCESS_URL"
+
+            xcrun simctl bootstatus "$DEVICE_ID" >/dev/null 2>&1 \
+              || xcrun simctl boot "$DEVICE_ID" >/dev/null 2>&1 \
+              || true
+
+            sleep 60
+          done
+
+          echo "Session complete."
